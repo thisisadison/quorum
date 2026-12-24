@@ -1,26 +1,19 @@
-"""Per-item signals: how much to trust each LLM label, seen from different angles.
+"""Per-item signals: how much to trust each LLM label, seen from three viewpoints.
 
+  signal             viewpoint                   question it answers
+  -----------------  --------------------------  --------------------------------------------
+  log_entropy_mean   within each labeller        how torn was each LLM (scale-normalised)?
+  jsd / log_jsd      between the labellers       do the LLMs' probability distributions diverge?
+  oof_el2n           downstream learner (corpus) does the LLM label contradict the rest of the pool?
 
-  signal        viewpoint                question it answers                  blind spot
-  ------------  -----------------------  -----------------------------------  ---------------------------------
-  disagreement  between the labellers    did the LLMs give the same label?    mistakes the LLMs all share
-  entropy       within each labeller     how torn was the LLM between labels? LLMs can be confidently wrong
-  perplexity    within each labeller     how unusual was the sentence text?   ordinary text can still be mislabelled
+Legacy / baseline / negative-result columns retained in the table:
+  - disagreement:          hard 3-level vote disagreement (defines agreement-only baseline)
+  - entropy_mean:          raw unscaled entropy mean (kept for ablation comparison)
+  - perplexity_rank_mean:  within-model percentile rank of prompt-conditioned perplexity
+                           (dropped from the Quorum score; AUROC ~0.527, reported as negative result)
 
-
-  - agreement + low entropy   = confident consensus, most likely correct
-  - agreement + high entropy  = hesitant consensus, may be a shared guess (agreement alone misses this)
-  - agreement + high perplexity on unusual text = the LLMs may share the same misunderstanding
-  - disagreement              = a warning sign on its own, whatever the confidence
-
-  
-missing: all three signals come from the same LLMs, so if every
-LLM is confidently wrong in the same way, nothing here catches it. a learner's
-view (EL2N, from a classifier trained on the LLM labels) would add a fourth,
-independent angle. it is an optional extension because it needs a training run.
-
-every signal comes from the single labelling pass, so no extra model runs and
-no human labels are needed.
+Every Quorum signal is computed with zero human labels. Anti-leakage guards ensure
+ground-truth label columns are never passed into signal construction or OOF scoring.
 """
 
 import json
@@ -28,8 +21,21 @@ from collections import Counter
 
 import numpy as np
 import pandas as pd
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.linear_model import LogisticRegression
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
 
 LABELS = ["negative", "neutral", "positive"]   # same order as the columns in the labels CSV
+EPS = 1e-12
+
+
+def _zscore(series):
+    """Standardise a numeric pandas Series; return zeros if constant to avoid NaNs."""
+    std = series.std()
+    if std == 0 or np.isnan(std):
+        return pd.Series(np.zeros(len(series), dtype=float), index=series.index)
+    return (series - series.mean()) / std
 
 
 # ---------------------------------------------------------------------------
@@ -126,9 +132,135 @@ def add_disagreement(combined, model_names):
     return combined
 
 
-def build_signal_table(paths):
-    """one row per sentence with every signal for every model.
-    paths: {"gemma": "labels_gemma-2-9b-it.csv", ...}"""
+def add_log_entropy(combined, model_names):
+    """Scale-normalise per-model entropy so sharp and soft models contribute equally.
+
+    Adds:
+      - log_entropy_{m}: log10(clip(entropy_{m}, EPS)) for each model
+      - log_entropy_mean: mean of log_entropy_{m} across models
+      - entropy_rank_mean: mean of within-model percentile ranks of entropy
+    """
+    combined = combined.copy()
+    log_cols = []
+    rank_cols = []
+    for m in model_names:
+        log_col = f"log_entropy_{m}"
+        combined[log_col] = np.log10(np.clip(combined[f"entropy_{m}"].to_numpy(dtype=float), EPS, None))
+        log_cols.append(log_col)
+        rank_cols.append(combined[f"entropy_{m}"].rank(pct=True))
+
+    combined["log_entropy_mean"] = combined[log_cols].mean(axis=1)
+    combined["entropy_rank_mean"] = pd.concat(rank_cols, axis=1).mean(axis=1)
+    return combined
+
+
+def add_jsd(combined, model_names):
+    """Compute soft disagreement between models via Jensen-Shannon divergence (JSD).
+
+    Satisfies the uncertainty decomposition:
+      ens_entropy (total) = entropy_mean (within-model) + jsd (between-model)
+
+    Adds:
+      - ens_entropy: entropy of the mean probability vector across models
+      - jsd:         ens_entropy - entropy_mean (clipped at 0 for float rounding)
+      - log_jsd:     log10(clip(jsd, EPS))
+    """
+    combined = combined.copy()
+    probs = [combined[[f"{label}_{m}" for label in LABELS]].to_numpy(dtype=float) for m in model_names]
+    p_bar = np.mean(probs, axis=0)
+    p_bar_clip = np.clip(p_bar, EPS, 1.0)
+    combined["ens_entropy"] = -np.sum(p_bar_clip * np.log(p_bar_clip), axis=1)
+    combined["jsd"] = np.clip(combined["ens_entropy"] - combined["entropy_mean"], 0.0, None)
+    combined["log_jsd"] = np.log10(np.clip(combined["jsd"].to_numpy(dtype=float), EPS, None))
+    return combined
+
+
+# ---------------------------------------------------------------------------
+# downstream learner view (corpus consistency, zero human labels)
+# ---------------------------------------------------------------------------
+
+def add_oof_el2n(combined, sentences_df, n_splits=5, seed=42, balanced=True):
+    """Compute out-of-fold EL2N using a TF-IDF + LogisticRegression classifier
+    trained strictly on LLM majority_label (zero human labels).
+
+    Anti-leakage guard: rejects DataFrames containing ground-truth label columns.
+    """
+    forbidden = {"label", "human_label"} & set(sentences_df.columns)
+    if forbidden:
+        raise ValueError(f"Ground-truth label columns not allowed in add_oof_el2n: {sorted(forbidden)}")
+
+    required = {"item_id", "sentence"}
+    missing = required - set(sentences_df.columns)
+    if missing:
+        raise ValueError(f"sentences_df missing required columns: {sorted(missing)}")
+
+    merged = combined.merge(sentences_df[["item_id", "sentence"]], on="item_id", how="left")
+    if len(merged) != len(combined):
+        raise ValueError(f"Row count changed after merging sentences: {len(combined)} -> {len(merged)}")
+    if merged["sentence"].isna().any():
+        raise ValueError("Missing sentences for some item_id values in add_oof_el2n")
+
+    class_weight = "balanced" if balanced else None
+    clf = make_pipeline(
+        TfidfVectorizer(ngram_range=(1, 2), max_features=15000),
+        LogisticRegression(max_iter=1000, C=2.0, class_weight=class_weight),
+    )
+    cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    oof_probs = cross_val_predict(
+        clf,
+        merged["sentence"],
+        merged["majority_label"],
+        cv=cv,
+        method="predict_proba",
+    )
+
+    classes = sorted(merged["majority_label"].unique())
+    cls_to_idx = {c: i for i, c in enumerate(classes)}
+    y_idx = merged["majority_label"].map(cls_to_idx).to_numpy()
+    onehot = np.eye(len(classes))[y_idx]
+
+    result = combined.copy()
+    result["oof_el2n"] = np.linalg.norm(oof_probs - onehot, axis=1)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# combined unsupervised Quorum score
+# ---------------------------------------------------------------------------
+
+def add_quorum_score(combined):
+    """Combine signals into a zero-label suspicion score (lower = more reliable).
+
+    Adds:
+      - quorum_2sig:        mean z-score of log_entropy_mean and log_jsd
+      - quorum_score:       mean z-score of all 3 views if oof_el2n is present,
+                            otherwise equal to quorum_2sig
+      - quorum_reliability: 1 - percentile rank of quorum_score (higher = more reliable)
+    """
+    combined = combined.copy()
+    z_log_ent = _zscore(combined["log_entropy_mean"])
+    z_log_jsd = _zscore(combined["log_jsd"])
+    combined["quorum_2sig"] = (z_log_ent + z_log_jsd) / 2.0
+
+    if "oof_el2n" in combined.columns:
+        z_el2n = _zscore(combined["oof_el2n"])
+        combined["quorum_score"] = (z_log_ent + z_log_jsd + z_el2n) / 3.0
+    else:
+        combined["quorum_score"] = combined["quorum_2sig"]
+
+    combined["quorum_reliability"] = 1.0 - combined["quorum_score"].rank(pct=True)
+    return combined
+
+
+def build_signal_table(paths, pool_path=None, oof_balanced=True):
+    """One row per sentence with every signal for every model.
+
+    paths: {"gemma": "labels_gemma-2-9b-it.csv", ...}
+    pool_path: optional path to pool CSV (reads strictly item_id and sentence;
+               never loads human labels). When provided, computes oof_el2n and
+               the 3-view quorum_score.
+    oof_balanced: whether to use class_weight="balanced" for OOF EL2N.
+    """
     names = list(paths)
     combined = add_disagreement(combine_models(paths), names)
 
@@ -137,9 +269,21 @@ def build_signal_table(paths):
         one = one.rename(columns={"entropy": f"entropy_{name}", "perplexity": f"perplexity_{name}"})
         combined = combined.merge(one, on="item_id")
 
-    # one summary value per signal across the models, so later steps have a single column to use.
-    # perplexity scales differ between models, so it is averaged as a percentile rank within each model
+    # Legacy summary columns retained for ablation and negative-result reporting.
     combined["entropy_mean"] = combined[[f"entropy_{m}" for m in names]].mean(axis=1)
     ranks = [combined[f"perplexity_{m}"].rank(pct=True) for m in names]
     combined["perplexity_rank_mean"] = pd.concat(ranks, axis=1).mean(axis=1)
+
+    combined = add_log_entropy(combined, names)
+    combined = add_jsd(combined, names)
+
+    if pool_path is not None:
+        sentences_df = pd.read_csv(pool_path, usecols=["item_id", "sentence"])
+        combined = add_oof_el2n(combined, sentences_df, balanced=oof_balanced)
+
+    combined = add_quorum_score(combined)
+
+    assert "label" not in combined.columns and "human_label" not in combined.columns, (
+        "Ground-truth label column leaked into signal table"
+    )
     return combined

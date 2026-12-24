@@ -24,8 +24,11 @@ MODELS = [
 
 
 def run_model(model_name, pool, prompt_template, out_dir):
-    """label the pool with one model, save labels_<model>.csv, return its summary"""
-    out_path = out_dir / f"labels_{model_name.split('/')[-1]}.csv"
+    """label the pool with one model, keep raw outputs in labels_<model>.csv
+    and write human-label evaluation to eval_<model>.csv"""
+    short_name = model_name.split("/")[-1]
+    out_path = out_dir / f"labels_{short_name}.csv"
+    eval_path = out_dir / f"eval_{short_name}.csv"
     model, tokenizer = None, None
     try:
         model, tokenizer = load_model(model_name)
@@ -39,7 +42,7 @@ def run_model(model_name, pool, prompt_template, out_dir):
 
         check_label_mass(results)
         compare = add_human_labels(results, pool)
-        compare.to_csv(out_path, index=False)
+        compare.to_csv(eval_path, index=False)
 
         summary = evaluate(compare, model_name)
         summary["minutes"] = elapsed / 60

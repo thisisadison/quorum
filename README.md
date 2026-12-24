@@ -33,6 +33,29 @@ Each pool sentence is labelled by three open-weight LLMs from different develope
 - **Probabilities, not text:** the model reads the prompt once, and the probability of each label is taken from the first token of its answer. All written forms of a label (e.g. `positive`, `Positive`) are summed, since models differ in which form they prefer. The three probabilities are rescaled to sum to 1, and the highest is the model's label.
 - **Checks:** a run stops if two labels share a token, if any probability is NaN, or if more than 1% of sentences put less than 90% of the probability on the three labels.
 - **Pilot:** the method was tested on 100 pool sentences before the full run (`notebooks/llm_pilot.ipynb`). Mistral-7B-Instruct-v0.3 was tested and replaced, as its accuracy was below always predicting neutral and its confidence was the same whether right or wrong. Granite-3.3-8B-Instruct was dropped, as its answers often start with a tag, so the label cannot be read from the first token.
+- **Full pool run (4,112 sentences):** all three models completed with 0% low-label-mass flags (~13–15 min per model on Kaggle T4 x2). Raw model outputs are stored in `labels_<model>.csv` and human-label evaluation summaries in separate `eval_<model>.csv` files.
+
+| Model | Accuracy | Macro-F1 | Conf. when right | Conf. when wrong |
+|---|---|---|---|---|
+| Qwen3-8B | 82.2% | 0.818 | 98.7% | 94.5% |
+| Llama-3.1-8B-Instruct | 79.6% | 0.774 | 92.9% | 80.4% |
+| Gemma-2-9B-it | 76.8% | 0.778 | 97.2% | 92.0% |
+
+## Reliability scoring (3-view unsupervised signals)
+
+Quorum scores every pool sentence with **zero human labels** by combining three complementary viewpoints (each standardised with z-scores across the pool; lower `quorum_score` = more reliable, higher `quorum_reliability` = more reliable):
+
+1. **Within-LLM uncertainty — `log_entropy_mean`:** mean of `log10(entropy)` across the three LLMs. Log-scaling corrects a ~14,000x entropy scale gap between sharp models (`Qwen` median `9.1e-6`) and softer models (`Llama` median `1.3e-1`).
+2. **Between-LLM disagreement — `jsd` / `log_jsd`:** Jensen-Shannon divergence ($H(\bar{p}) - \frac{1}{3}\sum H(p_m)$) measures continuous probability disagreement across models, replacing coarse 3-level hard voting.
+3. **Downstream learner consistency — `oof_el2n`:** 5-fold out-of-fold EL2N from a balanced `TF-IDF + LogisticRegression` classifier trained strictly on the LLM `majority_label` (anti-leakage guards reject ground-truth label columns). Flags sentences whose LLM label contradicts patterns across the rest of the pool, catching shared confident LLM mistakes.
+
+Hard `disagreement` is retained to construct the **agreement-only baseline** (`disagreement == 0`, 2,932 / 4,112 sentences = 71.3%). Prompt-conditioned **perplexity** is retained for reporting as a negative result (AUROC `0.527`, near chance) and excluded from the Quorum score.
+
+| Score (matched @ 71.3% / 2,932 rows) | AUROC (all) | AUROC (agreed) | Acc | Macro-F1 | Wrong labels kept |
+|---|---|---|---|---|---|
+| Agreement-only (`disagreement == 0`) | 0.678 | 0.500 | 89.70% | 0.8918 | 302 |
+| Quorum 2-signal (`log_entropy_mean + log_jsd`) | 0.800 | 0.805 | 91.17% | 0.9092 | 259 |
+| **Quorum 3-view (`+ oof_el2n`)** | **0.834** | **0.836** | **92.50%** | **0.9228** | **220** |
 
 ## Repository structure
 
@@ -43,17 +66,27 @@ quorum/
 │       └── prompt_v1.txt        # LLM labelling prompt
 ├── data/                        # created locally, not in the repository
 │   ├── processed/               # pool.csv and test.csv
-│   └── pilot/                   # LLM pilot results, one CSV per model
+│   ├── pilot/                   # LLM pilot results, one CSV per model
+│   ├── labels/                  # full-pool LLM outputs (labels_*.csv, eval_*.csv, labelling_summary.csv)
+│   └── signals/                 # signals.csv (3-view Quorum signals & baseline columns)
 ├── notebooks/
 │   ├── dataset_selection.ipynb  # candidate datasets and selection rationale
 │   ├── fyp_eda.ipynb            # exploratory data analysis of Financial PhraseBank
 │   ├── llm_pilot.ipynb          # LLM labelling pilot (runs on Kaggle GPU)
-│   └── llm_pilot_analysis.ipynb # agreement between the LLMs on the pilot
+│   ├── llm_pilot_analysis.ipynb # agreement between the LLMs on the pilot
+│   ├── kaggle_labelling.ipynb   # full-pool Kaggle GPU launcher
+│   └── signal_analysis.ipynb    # signal AUROC, ablation, and matched-budget analysis
 ├── scripts/
-│   └── run_prepare_data.py      # creates the pool/test split
+│   ├── run_prepare_data.py      # creates the pool/test split
+│   ├── run_labelling.py         # runs full-pool labelling across the 3 LLMs
+│   ├── run_signals.py           # computes signals.csv with zero human labels
+│   └── test_signals.py          # unit tests for signals and anti-leakage guards
 ├── src/
 │   └── quorum/
-│       └── data_prep.py         # loading, deduplication and pool/test split
+│       ├── data_prep.py         # loading, deduplication and pool/test split
+│       ├── labelling.py         # first-token probability extraction & sanity checks
+│       ├── evaluation.py        # human-label evaluation helpers (kept separate from scoring)
+│       └── signals.py           # entropy, JSD, OOF EL2N, and Quorum score
 └── requirements.txt
 ```
 
@@ -90,12 +123,18 @@ NLTK stopwords are downloaded automatically when the EDA notebook runs.
 PYTHONPATH=src python scripts/run_prepare_data.py
 ```
 
-**LLM labelling pilot:** `notebooks/llm_pilot.ipynb` needs a GPU and runs on Kaggle (GPU T4 x2).
+**LLM labelling (pilot & full pool):** `notebooks/llm_pilot.ipynb` and `notebooks/kaggle_labelling.ipynb` need a GPU and run on Kaggle (GPU T4 x2).
 1. Upload `data/processed/pool.csv` as a private Kaggle dataset and add it to the notebook.
 2. Accept the model terms for Gemma and Llama on Hugging Face, create a read token, and add it in Kaggle under Add-ons → Secrets as `HF_TOKEN`.
-3. Set the accelerator to GPU T4 x2 and run all cells. Results are saved to `/kaggle/working/`; download them into `data/pilot/`.
+3. Set the accelerator to GPU T4 x2 and run all cells (full pool uses `scripts/run_labelling.py`). Download the CSVs from `/kaggle/working/` into `data/pilot/` or `data/labels/`.
 
-**Agreement analysis:** open `notebooks/llm_pilot_analysis.ipynb` locally once the pilot CSVs are in `data/pilot/`.
+**Signal computation & unit tests:**
+```bash
+PYTHONPATH=src python scripts/test_signals.py
+PYTHONPATH=src python scripts/run_signals.py
+```
+
+**Analysis notebooks:** open `notebooks/llm_pilot_analysis.ipynb` for pilot agreement, or `notebooks/signal_analysis.ipynb` for signal AUROC, ablation, and matched-budget filtering comparisons.
 
 ## References
 
