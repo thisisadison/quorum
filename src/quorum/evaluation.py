@@ -6,7 +6,6 @@ from quorum.labelling import LABELS
 
 LABEL_MAP = {0: "negative", 1: "neutral", 2: "positive"}
 
-
 def add_human_labels(results, df):
     """attach the human label to each result, matched on item_id"""
     compare = results.merge(df[["item_id", "label"]], on="item_id")
