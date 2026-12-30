@@ -179,9 +179,13 @@ def add_jsd(combined, model_names):
 # downstream learner view (corpus consistency, zero human labels)
 # ---------------------------------------------------------------------------
 
-def add_oof_el2n(combined, sentences_df, n_splits=5, seed=42, balanced=True):
+def add_oof_el2n(combined, sentences_df, n_splits=5, seed=42, balanced=False, C=1.0):
     """Compute out-of-fold EL2N using a TF-IDF + LogisticRegression classifier
     trained strictly on LLM majority_label (zero human labels).
+
+    Defaults to balanced=False and C=1.0 because EL2N relies on calibrated
+    posterior probabilities P(y|x); class_weight="balanced" warps class priors
+    away from the empirical distribution.
 
     Anti-leakage guard: rejects DataFrames containing ground-truth label columns.
     """
@@ -203,7 +207,7 @@ def add_oof_el2n(combined, sentences_df, n_splits=5, seed=42, balanced=True):
     class_weight = "balanced" if balanced else None
     clf = make_pipeline(
         TfidfVectorizer(ngram_range=(1, 2), max_features=15000),
-        LogisticRegression(max_iter=1000, C=2.0, class_weight=class_weight),
+        LogisticRegression(max_iter=1000, C=C, class_weight=class_weight),
     )
     cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
     oof_probs = cross_val_predict(
@@ -252,14 +256,15 @@ def add_quorum_score(combined):
     return combined
 
 
-def build_signal_table(paths, pool_path=None, oof_balanced=True):
+def build_signal_table(paths, pool_path=None, oof_balanced=False):
     """One row per sentence with every signal for every model.
 
     paths: {"gemma": "labels_gemma-2-9b-it.csv", ...}
     pool_path: optional path to pool CSV (reads strictly item_id and sentence;
                never loads human labels). When provided, computes oof_el2n and
                the 3-view quorum_score.
-    oof_balanced: whether to use class_weight="balanced" for OOF EL2N.
+    oof_balanced: whether to use class_weight="balanced" for OOF EL2N
+                  (default False for calibrated posterior probabilities).
     """
     names = list(paths)
     combined = add_disagreement(combine_models(paths), names)
