@@ -1,0 +1,13 @@
+split,tier,n,share,weight_min,weight_mean,weight_max,neg_share,neu_share,pos_share
+unfiltered_majority,tier1,5000,1.0,1.0,1.0,1.0,0.227,0.431,0.342
+agreement_only,tier1,2755,0.551,1.0,1.0,1.0,0.278,0.35,0.372
+quorum_adaptive,tier1,2755,0.551,1.0,1.0,1.0,0.199,0.429,0.373
+quorum_cv,tier1,3250,0.65,1.0,1.0,1.0,0.195,0.437,0.368
+quorum_weighted_sigmoid,tier1,5000,1.0,0.1795,0.4958,0.9328,0.227,0.431,0.342
+human_upper_bound,tier1,5000,1.0,1.0,1.0,1.0,0.156,0.453,0.391
+qwen_only,tier2,5000,1.0,1.0,1.0,1.0,0.205,0.491,0.304
+random_adaptive,tier2,2755,0.551,1.0,1.0,1.0,0.224,0.436,0.34
+quorum_2sig_adaptive,tier2,2755,0.551,1.0,1.0,1.0,0.24,0.372,0.388
+quorum_60,tier2,3000,0.6,1.0,1.0,1.0,0.194,0.437,0.37
+quorum_80,tier2,4000,0.8,1.0,1.0,1.0,0.199,0.446,0.355
+quorum_weighted_sq,tier2,5000,1.0,0.0,0.3332,0.9996,0.227,0.431,0.342
